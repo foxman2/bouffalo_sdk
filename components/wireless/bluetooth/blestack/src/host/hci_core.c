@@ -508,10 +508,26 @@ int bt_hci_cmd_send_sync(u16_t opcode, struct net_buf *buf,
     k_sem_give(&g_poll_sem);
     #endif
 	err = k_sem_take(&sync_sem, HCI_CMD_TIMEOUT);
-    #ifdef BFLB_BLE_PATCH_FREE_ALLOCATED_BUFFER_IN_OS
-    k_sem_delete(&sync_sem);
-    #endif
-	__ASSERT(err == 0, "k_sem_take failed with err %d", err);
+	if (bt_dev.drv->command_timeout) {
+		/* Completion and timeout share the same lock. A late event
+		 * must not access a semaphore or state on the caller's stack.
+		 */
+		unsigned int key = irq_lock();
+		cmd(buf)->sync = NULL;
+		cmd(buf)->state = NULL;
+		irq_unlock(key);
+		k_sem_delete(&sync_sem);
+		if (err) {
+			bt_dev.drv->command_timeout(opcode);
+			net_buf_unref(buf);
+			return -ETIME;
+		}
+	} else {
+#ifdef BFLB_BLE_PATCH_FREE_ALLOCATED_BUFFER_IN_OS
+		k_sem_delete(&sync_sem);
+#endif
+		__ASSERT(err == 0, "k_sem_take failed with err %d", err);
+	}
 
 	BT_DBG("opcode 0x%04x status 0x%02x", opcode, cmd(buf)->status);
 
@@ -533,6 +549,10 @@ int bt_hci_cmd_send_sync(u16_t opcode, struct net_buf *buf,
 	    case 0xff:
 		    err = -ETIME;
             BT_ERR("k_sem_take timeout with opcode 0x%04x", opcode);
+			if (bt_dev.drv->command_timeout) {
+				bt_dev.drv->command_timeout(opcode);
+				break;
+			}
 		    #if (defined(BL602)|| defined(BL702)) && defined(BFLB_HOST_ASSISTANT)
 			BT_ERR("Restart and restore bt");
 			hci_cmd_to_cnt++;
@@ -4109,6 +4129,8 @@ static void hci_cmd_done(u16_t opcode, u8_t status, struct net_buf *buf)
 			opcode, cmd(buf)->opcode);
 	}
 
+	bool recoverable = bt_dev.drv->command_timeout != NULL;
+	unsigned int key = recoverable ? irq_lock() : 0;
 	if (cmd(buf)->state && !status) {
 		struct cmd_state_set *update = cmd(buf)->state;
 
@@ -4119,6 +4141,28 @@ static void hci_cmd_done(u16_t opcode, u8_t status, struct net_buf *buf)
 		cmd(buf)->status = status;
 		k_sem_give(cmd(buf)->sync);
 	}
+	if (recoverable)
+		irq_unlock(key);
+}
+
+static struct net_buf *take_sent_cmd(void)
+{
+	unsigned int key = irq_lock();
+	struct net_buf *buf = bt_dev.sent_cmd;
+	bt_dev.sent_cmd = NULL;
+	irq_unlock(key);
+	return buf;
+}
+
+void bt_hci_driver_failed(void)
+{
+	struct net_buf *buf = take_sent_cmd();
+	if (buf) {
+		hci_cmd_done(cmd(buf)->opcode, BT_HCI_ERR_UNSPECIFIED, buf);
+		net_buf_unref(buf);
+	}
+	/* Let queued commands reach the driver and fail while it is offline. */
+	k_sem_give(&bt_dev.ncmd_sem);
 }
 
 static void hci_cmd_complete(struct net_buf *buf)
@@ -4700,10 +4744,7 @@ static void send_cmd(void)
 	err = bt_send(buf);
 	if (err) {
 		BT_ERR("Unable to send to driver (err %d)", err);
-		k_sem_give(&bt_dev.ncmd_sem);
-		hci_cmd_done(cmd(buf)->opcode, BT_HCI_ERR_UNSPECIFIED, buf);
-		net_buf_unref(bt_dev.sent_cmd);
-		bt_dev.sent_cmd = NULL;
+		bt_hci_driver_failed();
 		net_buf_unref(buf);
 	}
 }
@@ -8456,13 +8497,7 @@ struct net_buf *bt_buf_get_rx(enum bt_buf_type type, s32_t timeout)
 
 struct net_buf *bt_buf_get_cmd_complete(s32_t timeout)
 {
-	struct net_buf *buf;
-	unsigned int key;
-
-	key = irq_lock();
-	buf = bt_dev.sent_cmd;
-	bt_dev.sent_cmd = NULL;
-	irq_unlock(key);
+	struct net_buf *buf = take_sent_cmd();
 
 	BT_DBG("sent_cmd %p", buf);
 

@@ -158,7 +158,15 @@ struct bt_hci_driver {
 	 * @return 0 on success or negative error number on failure.
 	 */
 	int (*send)(struct net_buf *buf);
+
+	/* Optional: stop accepting traffic when a Host command times out. */
+	void (*command_timeout)(u16_t opcode);
 };
+
+/* Fail the pending command locally. The transport must first stop accepting
+ * sends and stop reporting events from the failed session. Call in task context.
+ */
+void bt_hci_driver_failed(void);
 
 /**
  * @brief Register a new HCI driver to the Bluetooth stack.
